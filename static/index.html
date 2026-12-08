@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>FPL Simulator</title>
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=5">
 </head>
 <body>
   <header class="topbar">
@@ -16,7 +16,9 @@
       </div>
     </div>
     <nav class="tabs" role="tablist">
-      <button class="tab active" data-tab="planner">Planner</button>
+      <button class="tab active" data-tab="clubs"><span class="step">1</span>Teams</button>
+      <button class="tab" data-tab="players"><span class="step">2</span>Players</button>
+      <button class="tab" data-tab="planner"><span class="step">3</span>Planner</button>
       <button class="tab" data-tab="projections">Projections</button>
       <button class="tab" data-tab="fixtures">Fixtures</button>
     </nav>
@@ -24,8 +26,55 @@
   </header>
 
   <main>
+    <!-- STEP 1: CLUBS -->
+    <section id="clubs" class="panel active">
+      <div class="step-head">
+        <div>
+          <h2>Step 1 · Team season projections</h2>
+          <p class="hint" id="clubs-intro">Loading…</p>
+        </div>
+        <div class="step-actions">
+          <label class="inline check"><input type="checkbox" id="autobalance" checked> Auto-balance</label>
+          <button class="ghost small" id="clubs-reset">Reset all</button>
+          <button class="primary" id="clubs-next">Continue to players →</button>
+        </div>
+      </div>
+      <div class="balance card" id="balance"></div>
+      <div class="card table-wrap">
+        <table id="clubs-table"><thead></thead><tbody></tbody></table>
+      </div>
+      <p class="hint pad">Goals = half actual goals, half xG. Season totals = so far + rest of season. Edit the projected
+        season goals scored or conceded with the buttons or by typing. With auto-balance on, the change is matched by the club's
+        remaining opponents, split by how many times each still plays it. Locked clubs are left alone. Clean sheets and assists
+        are worked out from the goals and update automatically.</p>
+    </section>
+
+    <!-- STEP 2: PLAYERS -->
+    <section id="players" class="panel">
+      <div class="step-head">
+        <div>
+          <h2>Step 2 · Player shares</h2>
+          <p class="hint" id="players-intro">Pick a club to split its rest-of-season goals and assists between its players.</p>
+        </div>
+        <div class="step-actions">
+          <button class="ghost small" id="players-reset-club">Reset club</button>
+          <button class="ghost small" id="players-reset">Reset all</button>
+          <button class="primary" id="players-next">Continue to planner →</button>
+        </div>
+      </div>
+      <div class="club-pills" id="club-pills"></div>
+      <div class="card" id="club-summary"></div>
+      <div class="card table-wrap">
+        <table id="players-table"><thead></thead><tbody></tbody><tfoot></tfoot></table>
+      </div>
+      <p class="hint pad">Shares start from each player's scoring rate relative to the club, times their expected minutes, blending
+        last season with this one. Players in their first season at a club start from the average of players at the same
+        position and a similar price. Change a share and the difference is taken from (or given to) the unlocked rows in proportion.
+        Expected minutes should total about 990 a match (11 × 90). Clubs more than 5% away are flagged.</p>
+    </section>
+
     <!-- PLANNER -->
-    <section id="planner" class="panel active">
+    <section id="planner" class="panel">
       <div class="planner-grid">
         <aside class="card side">
           <h2>Your team</h2>
@@ -98,6 +147,7 @@
 
     <!-- PROJECTIONS -->
     <section id="projections" class="panel">
+      <div class="movers" id="movers"></div>
       <div class="card controls">
         <input id="search" placeholder="Search player or team…">
         <div class="seg" id="pos-filter">
@@ -136,8 +186,9 @@
       </div>
       <div class="card ratings">
         <h3>Team ratings</h3>
-        <p class="hint">Attack: goals scored relative to an average team. Defence: goals conceded relative to average (lower is better). Fitted to
-          this season's xG and goals, weighted towards recent matches, with schedule strength taken into account.</p>
+        <p class="hint">From your step 1 projections. Attack: expected goals per remaining match relative to an average club. Defence:
+          expected goals conceded per remaining match relative to average (lower is better). Fixture odds are fitted so each club's
+          remaining matches add up to its projected totals.</p>
         <div id="ratings"></div>
       </div>
     </section>
@@ -145,6 +196,6 @@
 
   <div id="toast" hidden></div>
   <div id="loading" hidden><div class="spinner"></div><span id="loading-msg">Working…</span></div>
-  <script src="app.js"></script>
+  <script src="app.js?v=5"></script>
 </body>
 </html>

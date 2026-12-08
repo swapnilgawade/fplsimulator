@@ -23,7 +23,22 @@ const state = {
   limit: 100,
   pos: "",
   fxMode: "attack",
+  assumptions: store.get("v2", null) || emptyAssumptions(),
+  projDirty: false,
+  clubs: null,
+  club: null,
+  playersView: null,
 };
+
+function emptyAssumptions() {
+  return { clubs: { for: {}, against: {} }, players: { goals: {}, assists: {}, minutes: {} }, locks: { clubs: [], players: [] }, autobalance: true };
+}
+// what the server needs (locks and UI flags stay in the browser)
+const serverAssumptions = () => ({ clubs: state.assumptions.clubs, players: state.assumptions.players });
+function saveAssumptions() {
+  store.set("v2", state.assumptions);
+  state.projDirty = true;
+}
 
 const CHIPS = [
   { key: "wildcard", label: "Wildcard" },
@@ -58,7 +73,8 @@ function toast(msg, ok = false) {
 }
 
 async function loadProjections() {
-  state.proj = await api("/api/projections", { minutes_override: state.overrides });
+  state.proj = await api("/api/projections", { minutes_override: state.overrides, assumptions: serverAssumptions() });
+  state.projDirty = false;
   state.byId = Object.fromEntries(state.proj.players.map((p) => [p.id, p]));
   const d = state.proj.next_deadline ? new Date(state.proj.next_deadline) : null;
   $("#deadline").textContent = d
@@ -72,13 +88,18 @@ async function loadProjections() {
 
 // ---------------------------------------------------------------- tabs
 
-$$(".tab").forEach((b) =>
-  b.addEventListener("click", () => {
-    $$(".tab").forEach((x) => x.classList.toggle("active", x === b));
-    $$(".panel").forEach((p) => p.classList.toggle("active", p.id === b.dataset.tab));
-    store.set("tab", b.dataset.tab);
-  })
-);
+async function showTab(name) {
+  $$(".tab").forEach((x) => x.classList.toggle("active", x.dataset.tab === name));
+  $$(".panel").forEach((p) => p.classList.toggle("active", p.id === name));
+  store.set("tab", name);
+  window.scrollTo(0, 0);
+  if (["planner", "projections", "fixtures"].includes(name) && state.projDirty) {
+    busy("Recalculating points from your team and player projections…");
+    try { await loadProjections(); } catch (e) { toast(e.message); } finally { busy(); }
+  }
+  if (name === "players" && !state.playersView) loadPlayers();
+}
+$$(".tab").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
 
 function initSelectors() {
   const gws = state.proj.gws;
@@ -169,6 +190,7 @@ function renderProjections() {
     })
     .join("");
   $("#more").hidden = rows.length <= state.limit;
+  renderMovers();
   $("#clear-overrides").hidden = !Object.keys(state.overrides).length;
 }
 
@@ -373,6 +395,7 @@ $("#run").onclick = async () => {
     locked: state.locked,
     banned: state.banned,
     minutes_override: state.overrides,
+    assumptions: serverAssumptions(),
   };
   busy("Optimising, which can take up to a minute…");
   try {
@@ -461,21 +484,331 @@ function renderGw() {
   </div>`;
 }
 
+// ---------------------------------------------------------------- step 1: team season projections
+
+async function loadClubs() {
+  state.clubs = await api("/api/v2/clubs", { assumptions: serverAssumptions() });
+  renderClubs();
+}
+
+function renderClubs() {
+  const v = state.clubs;
+  if (!v) return;
+  const lastPct = Math.round(v.w * 100);
+  $("#clubs-intro").innerHTML = `Projected 38-game totals for GW${v.gw} predictions: <b>${lastPct}%</b> last season (${esc(v.season.replace("-", "/"))})
+    and <b>${100 - lastPct}%</b> this season's pace. The weight on last season falls each gameweek and reaches 0% at GW25.
+    Promoted clubs use the average of last season's relegated clubs.`;
+  const b = v.balance;
+  $("#balance").innerHTML = `<span>League totals for the rest of the season:</span> <b>${fmt(b.for)}</b> goals scored · <b>${fmt(b.against)}</b> conceded
+    ${b.ok ? `<span class="ok">✓ Balanced</span>` : `<span class="bad">✗ Out of balance by ${fmt(Math.abs(b.for - b.against))}. Fix it to continue.</span>`}
+    ${v.clamped.length ? `<span class="bad">Below this season's totals so far: ${v.clamped.map(esc).join(", ")}</span>` : ""}`;
+  $("#clubs-next").disabled = !b.ok;
+  const locks = new Set(state.assumptions.locks.clubs);
+
+  $("#clubs-table thead").innerHTML = `
+    <tr><th class="l"></th><th></th><th class="group" colspan="4">Goals scored</th><th class="group" colspan="4">Goals conceded</th><th class="group" colspan="2">Derived</th><th colspan="2"></th></tr>
+    <tr><th class="l">Club</th><th title="Matches played">P</th>
+      <th class="sub" title="This season so far (half goals, half xG)">So far</th><th class="sub" title="Last season, per 38 games">Last season</th><th class="sub" title="This season's pace over 38 games">Pace</th><th>Projected season</th>
+      <th class="sub">So far</th><th class="sub">Last season</th><th class="sub">Pace</th><th>Projected season</th>
+      <th title="Projected clean sheets for the season">Clean sheets</th><th title="Projected assists for the season">Assists</th><th>Lock</th><th></th></tr>`;
+
+  const stepper = (c, k) => {
+    const val = k === "for" ? c.season_for : c.season_against;
+    const base = k === "for" ? c.base.season_for : c.base.season_against;
+    const d = val - base;
+    const edited = Math.abs(d) >= 0.05;
+    return `<div class="stepper ${edited ? "edited" : ""}"><button data-act="dec" data-k="${k}" data-id="${c.id}" aria-label="Decrease">−</button><input inputmode="decimal" data-k="${k}" data-id="${c.id}" value="${fmt(val)}"><button data-act="inc" data-k="${k}" data-id="${c.id}" aria-label="Increase">+</button></div>
+      ${edited ? `<span class="delta ${(d > 0) === (k === "for") ? "up" : "down"}">${d > 0 ? "+" : ""}${fmt(d)} vs ${fmt(base)}</span>` : ""}`;
+  };
+  $("#clubs-table tbody").innerHTML = v.clubs.map((c) => `<tr>
+      <td class="l"><span class="pname">${esc(c.name)}</span>${c.last.source.startsWith("Avg") ? ` <span class="pos-tag" title="${esc(c.last.source)}">PROMOTED</span>` : ""}</td>
+      <td>${c.played}</td>
+      <td class="sub" title="${c.so_far.goals} goals, ${fmt(c.so_far.xg)} xG">${fmt(c.so_far.for)}</td><td class="sub" title="${esc(c.last.source)}">${fmt(c.last.for)}</td><td class="sub">${fmt(c.extrapolated.for)}</td>
+      <td>${stepper(c, "for")}</td>
+      <td class="sub" title="${c.so_far.conceded} conceded, ${fmt(c.so_far.xga)} xG against">${fmt(c.so_far.against)}</td><td class="sub" title="${esc(c.last.source)}">${fmt(c.last.against)}</td><td class="sub">${fmt(c.extrapolated.against)}</td>
+      <td>${stepper(c, "against")}</td>
+      <td>${fmt(c.clean_sheets)}</td><td>${fmt(c.assists)}</td>
+      <td><button class="lock ${locks.has(c.id) ? "on" : ""}" data-lock="${c.id}" title="Locked clubs aren't changed by auto-balance">${locks.has(c.id) ? "🔒" : "🔓"}</button></td>
+      <td>${Math.abs(c.adj.for) + Math.abs(c.adj.against) >= 0.05 ? `<button class="ghost small" data-reset="${c.id}">Reset</button>` : ""}</td>
+    </tr>`).join("");
+}
+
+function clubById(id) { return state.clubs.clubs.find((c) => c.id === +id); }
+
+function roundAdj(obj) {
+  for (const k of Object.keys(obj)) {
+    obj[k] = Math.round(obj[k] * 1e6) / 1e6;
+    if (Math.abs(obj[k]) < 1e-6) delete obj[k];
+  }
+}
+
+async function setClub(id, kind, value) {
+  const c = clubById(id);
+  const current = kind === "for" ? c.season_for : c.season_against;
+  const floor = kind === "for" ? c.so_far.for : c.so_far.against;
+  if (!isFinite(value)) return renderClubs();
+  if (value < floor - 1e-9) {
+    toast(`${c.name} have already ${kind === "for" ? "scored" : "conceded"} ${fmt(floor)} this season. The season total can't go below that.`);
+    return renderClubs();
+  }
+  return applyClubDelta(id, kind, value - current);
+}
+
+async function applyClubDelta(id, kind, delta) {
+  const c = clubById(id);
+  if (Math.abs(delta) < 1e-9) return renderClubs();
+  const adj = state.assumptions.clubs;
+  const other = kind === "for" ? "against" : "for";
+  const changes = { [kind]: { [id]: delta }, [other]: {} };
+
+  if (state.assumptions.autobalance) {
+    const locks = new Set(state.assumptions.locks.clubs);
+    const opps = Object.entries(state.clubs.remaining_vs[id] || {}).filter(([o]) => !locks.has(+o));
+    const n = opps.reduce((a, [, k]) => a + k, 0);
+    if (!n) {
+      toast(`All of ${c.name}'s remaining opponents are locked, so the change can't be balanced. Unlock one or turn off auto-balance.`);
+      return renderClubs();
+    }
+    for (const [o, k] of opps) {
+      const share = (delta * k) / n;
+      const oc = clubById(o);
+      const rest = other === "for" ? oc.rest_for : oc.rest_against;
+      if (rest + share < -1e-9) {
+        toast(`That would push ${oc.name} below their totals so far. Try a smaller change.`);
+        return renderClubs();
+      }
+      changes[other][o] = share;
+    }
+  }
+  for (const k of ["for", "against"]) {
+    for (const [t, d] of Object.entries(changes[k])) adj[k][t] = (adj[k][t] || 0) + d;
+    roundAdj(adj[k]);
+  }
+  saveAssumptions();
+  state.playersView = null;
+  try { await loadClubs(); } catch (e) { toast(e.message); }
+}
+
+$("#clubs-table").addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if (!btn) return;
+  if (btn.dataset.act) {
+    const c = clubById(btn.dataset.id);
+    const cur = btn.dataset.k === "for" ? c.season_for : c.season_against;
+    setClub(btn.dataset.id, btn.dataset.k, cur + (btn.dataset.act === "inc" ? 1 : -1));
+  } else if (btn.dataset.lock) {
+    const id = +btn.dataset.lock;
+    const locks = state.assumptions.locks.clubs;
+    state.assumptions.locks.clubs = locks.includes(id) ? locks.filter((x) => x !== id) : [...locks, id];
+    store.set("v2", state.assumptions);
+    renderClubs();
+  } else if (btn.dataset.reset) {
+    // undo the exact stored adjustment through the same balancing path, so the league stays balanced
+    const id = btn.dataset.reset;
+    (async () => {
+      for (const k of ["for", "against"]) {
+        const d = state.assumptions.clubs[k][id] || 0;
+        if (Math.abs(d) > 1e-9) await applyClubDelta(id, k, -d);
+      }
+    })();
+  }
+});
+$("#clubs-table").addEventListener("change", (e) => {
+  const inp = e.target.closest("input[data-k]");
+  if (inp) setClub(inp.dataset.id, inp.dataset.k, parseFloat(inp.value));
+});
+$("#clubs-table").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && e.target.matches("input[data-k]")) e.target.blur();
+});
+$("#autobalance").addEventListener("change", (e) => {
+  state.assumptions.autobalance = e.target.checked;
+  store.set("v2", state.assumptions);
+});
+$("#clubs-reset").onclick = async () => {
+  state.assumptions.clubs = { for: {}, against: {} };
+  saveAssumptions();
+  state.playersView = null;
+  await loadClubs();
+};
+$("#clubs-next").onclick = () => showTab("players");
+
+// ---------------------------------------------------------------- step 2: player shares
+
+async function loadPlayers(team) {
+  if (team) state.club = +team;
+  if (!state.club) state.club = store.get("club", null) || [...state.clubs.clubs].sort((a, b) => a.name.localeCompare(b.name))[0].id;
+  store.set("club", state.club);
+  try {
+    state.playersView = await api("/api/v2/players", { assumptions: serverAssumptions(), team: state.club });
+    renderPlayers();
+  } catch (e) { toast(e.message); }
+}
+
+function clubKeys(view) {
+  return [...view.rows.map((r) => String(r.id)), `rest:${view.team.id}`];
+}
+
+function renderPlayers() {
+  const v = state.playersView;
+  if (!v) return;
+  const tid = v.team.id;
+  const pa = state.assumptions.players;
+  const edited = new Set();
+  const teamOf = (k) => (k.startsWith("rest:") ? +k.slice(5) : state.byId?.[k]?.team);
+  for (const kind of ["goals", "assists", "minutes"]) for (const k of Object.keys(pa[kind])) edited.add(teamOf(k));
+
+  $("#club-pills").innerHTML = [...state.clubs.clubs].sort((a, b) => a.name.localeCompare(b.name)).map((c) =>
+    `<button class="${c.id === tid ? "on" : ""} ${v.minutes[c.id]?.flag ? "mflag" : ""} ${edited.has(c.id) ? "edited" : ""}" data-club="${c.id}"
+      title="${esc(c.name)}${v.minutes[c.id]?.flag ? ": expected minutes total " + fmt(v.minutes[c.id].total, 0) : ""}">${esc(c.short)}</button>`).join("");
+
+  const apg = state.clubs.assists_per_goal;
+  $("#club-summary").innerHTML = `
+    <div><div class="label">${esc(v.team.name)}: rest of season</div><b>${fmt(v.team.rest_for)}</b> goals · <b>${fmt(v.team.rest_for * apg)}</b> assists</div>
+    <div><div class="label">Matches left</div><b>${v.team.remaining}</b></div>
+    <div><div class="label">Projected season goals</div><b>${fmt(v.team.season_for)}</b></div>
+    <div><div class="label">Expected minutes per match</div><b class="${v.minutes_flag ? "warnc" : "okc"}">${fmt(v.minutes_total, 0)}</b> <span class="hint">target 990 (±5%)</span></div>`;
+
+  const locks = new Set(state.assumptions.locks.players);
+  const lockBtn = (k) => `<button class="lock ${locks.has(k) ? "on" : ""}" data-plock="${k}" title="Locked rows keep their share when others change">${locks.has(k) ? "🔒" : "🔓"}</button>`;
+  const shareInput = (kind, k, val, base) => `<input class="share-input ${Math.abs(val - base) >= 0.05 ? "edited" : ""}" data-share="${kind}" data-key="${k}" inputmode="decimal" value="${fmt(val, 1)}" title="Starting share ${fmt(base, 1)}%">`;
+
+  $("#players-table thead").innerHTML = `<tr><th class="l">Player</th><th class="l">Pos</th><th>£</th><th title="Expected minutes per match">Mins / match</th>
+    <th>Goal share %</th><th title="Projected goals, rest of season">Goals</th><th>Assist share %</th><th title="Projected assists, rest of season">Assists</th>
+    <th class="l">Basis</th><th>Lock</th></tr>`;
+  $("#players-table tbody").innerHTML = v.rows.map((r) => {
+    const k = String(r.id);
+    const flag = r.status === "a" ? "" : `<span class="flag ${r.status === "d" ? "d" : "x"}" title="${esc(r.news)}"></span>`;
+    return `<tr>
+      <td class="l"><span class="pname">${esc(r.name)}</span>${flag}</td><td class="l pos-tag">${r.pos}</td><td>${fmt(r.price)}</td>
+      <td><input class="min-input ${Math.abs(r.minutes - r.base_minutes) >= 0.5 ? "edited" : ""}" data-min="${r.id}" data-base="${r.base_minutes}" inputmode="numeric" value="${fmt(r.minutes, 0)}" title="Model estimate ${fmt(r.base_minutes, 0)}"></td>
+      <td>${shareInput("goals", k, r.goal_share, r.base_goal_share)}</td><td>${fmt(r.goals, 2)}</td>
+      <td>${shareInput("assists", k, r.assist_share, r.base_assist_share)}</td><td>${fmt(r.assists, 2)}</td>
+      <td class="basis">${esc(r.last_src)}${r.this_mins ? ` · ${r.this_mins} mins this season` : ""}</td>
+      <td>${lockBtn(k)}</td></tr>`;
+  }).join("") + (() => {
+    const k = `rest:${tid}`;
+    return `<tr class="rest"><td class="l" colspan="4"><span class="pname">Rest of squad</span> <span class="hint">fringe players and own goals</span></td>
+      <td>${shareInput("goals", k, v.rest.goal_share, 3)}</td><td>${fmt((v.rest.goal_share / 100) * v.team.rest_for, 2)}</td>
+      <td>${shareInput("assists", k, v.rest.assist_share, 3)}</td><td>${fmt((v.rest.assist_share / 100) * v.team.rest_for * apg, 2)}</td>
+      <td></td><td>${lockBtn(k)}</td></tr>`;
+  })();
+
+  const gs = v.rows.reduce((a, r) => a + r.goal_share, 0) + v.rest.goal_share;
+  const as = v.rows.reduce((a, r) => a + r.assist_share, 0) + v.rest.assist_share;
+  const ok = (x) => Math.abs(x - 100) < 0.05;
+  $("#players-table tfoot").innerHTML = `<tr><td class="l" colspan="3">Total</td>
+    <td class="${v.minutes_flag ? "warnc" : "okc"}" title="Should be within 5% of 990">${fmt(v.minutes_total, 0)}${v.minutes_flag ? " ⚠" : ""}</td>
+    <td class="${ok(gs) ? "okc" : "warnc"}">${fmt(gs, 1)}% ${ok(gs) ? "✓" : ""}</td><td>${fmt(v.team.rest_for)}</td>
+    <td class="${ok(as) ? "okc" : "warnc"}">${fmt(as, 1)}% ${ok(as) ? "✓" : ""}</td><td>${fmt(v.team.rest_for * apg)}</td><td></td><td></td></tr>`;
+}
+
+async function setShare(kind, key, value) {
+  const v = state.playersView;
+  const field = kind === "goals" ? "goal_share" : "assist_share";
+  const cur = Object.fromEntries(v.rows.map((r) => [String(r.id), r[field]]));
+  cur[`rest:${v.team.id}`] = v.rest[field];
+  const locks = new Set(state.assumptions.locks.players);
+  const others = Object.keys(cur).filter((k) => k !== key && !locks.has(k));
+  const lockedSum = Object.keys(cur).filter((k) => k !== key && locks.has(k)).reduce((a, k) => a + cur[k], 0);
+  if (!isFinite(value)) return renderPlayers();
+  value = Math.max(0, Math.min(100 - lockedSum, value));
+  const delta = value - cur[key];
+  if (Math.abs(delta) < 1e-9) return renderPlayers();
+  if (!others.length) {
+    toast("Every other row is locked, so there's nothing to rebalance against. Unlock a row first.");
+    return renderPlayers();
+  }
+  const pool = others.reduce((a, k) => a + cur[k], 0);
+  const adj = state.assumptions.players[kind];
+  adj[key] = (adj[key] || 0) + delta;
+  for (const k of others) {
+    const part = pool > 0 ? (cur[k] / pool) * delta : delta / others.length;
+    adj[k] = (adj[k] || 0) - part;
+  }
+  roundAdj(adj);
+  saveAssumptions();
+  await loadPlayers();
+}
+
+$("#players-table").addEventListener("change", async (e) => {
+  const s = e.target.closest("input[data-share]");
+  if (s) return setShare(s.dataset.share, s.dataset.key, parseFloat(s.value));
+  const m = e.target.closest("input[data-min]");
+  if (m) {
+    const val = Math.max(0, Math.min(90, parseFloat(m.value)));
+    if (!isFinite(val)) return renderPlayers();
+    const d = val - parseFloat(m.dataset.base);
+    const adj = state.assumptions.players.minutes;
+    if (Math.abs(d) < 0.5) delete adj[m.dataset.min];
+    else adj[m.dataset.min] = Math.round(d * 10) / 10;
+    saveAssumptions();
+    await loadPlayers();
+  }
+});
+$("#players-table").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && e.target.matches("input")) e.target.blur();
+});
+$("#players-table").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-plock]");
+  if (!b) return;
+  const k = b.dataset.plock;
+  const locks = state.assumptions.locks.players;
+  state.assumptions.locks.players = locks.includes(k) ? locks.filter((x) => x !== k) : [...locks, k];
+  store.set("v2", state.assumptions);
+  renderPlayers();
+});
+$("#club-pills").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-club]");
+  if (b) loadPlayers(b.dataset.club);
+});
+$("#players-reset-club").onclick = async () => {
+  const keys = clubKeys(state.playersView);
+  for (const kind of ["goals", "assists", "minutes"]) for (const k of keys) delete state.assumptions.players[kind][k];
+  saveAssumptions();
+  await loadPlayers();
+};
+$("#players-reset").onclick = async () => {
+  state.assumptions.players = { goals: {}, assists: {}, minutes: {} };
+  saveAssumptions();
+  await loadPlayers();
+};
+$("#players-next").onclick = () => showTab("planner");
+
+// ---------------------------------------------------------------- v2 vs v1 comparison
+
+function renderMovers() {
+  const el = $("#movers");
+  if (!el || !state.proj) return;
+  const n = +$("#total-n").value || state.proj.gws.length;
+  const sum = (a) => a.slice(0, n).reduce((x, y) => x + y, 0);
+  const rows = state.proj.players
+    .map((p) => ({ p, v2: sum(p.xpts), v1: sum(p.v1_xpts || []) }))
+    .filter((r) => Math.max(r.v1, r.v2) >= 2 * n);
+  rows.forEach((r) => (r.d = r.v2 - r.v1));
+  const li = (r) => `<li><b>${esc(r.p.name)}</b> <span class="muted">${r.p.team_short} ${r.p.pos}</span>
+    <span class="${r.d > 0 ? "okc" : "warnc"}">${r.d > 0 ? "+" : ""}${fmt(r.d)}</span> <span class="muted">(${fmt(r.v1)} → ${fmt(r.v2)})</span></li>`;
+  const up = [...rows].sort((a, b) => b.d - a.d).slice(0, 8);
+  const down = [...rows].sort((a, b) => a.d - b.d).slice(0, 8);
+  el.innerHTML = `<div class="card"><h3>Biggest risers vs the v1 model, next ${n} GW${n > 1 ? "s" : ""}</h3><ol>${up.map(li).join("")}</ol></div>
+    <div class="card"><h3>Biggest fallers vs the v1 model</h3><ol>${down.map(li).join("")}</ol></div>`;
+}
+
 // ---------------------------------------------------------------- refresh / boot
 
 $("#refresh").onclick = async () => {
   busy("Re-downloading FPL data, which takes about 15s…");
-  try { await api("/api/refresh"); await loadProjections(); toast("Data refreshed", true); }
+  try { await api("/api/refresh"); await loadClubs(); state.playersView = null; await loadProjections(); toast("Data refreshed", true); }
   catch (e) { toast(e.message); } finally { busy(); }
 };
 
 (async function boot() {
-  const tab = store.get("tab", "planner");
-  $(`.tab[data-tab="${tab}"]`)?.click();
   $("#entry-id").value = store.get("entry", "");
+  $("#autobalance").checked = state.assumptions.autobalance !== false;
   busy("Loading projections…");
   try {
+    await loadClubs();
     await loadProjections();
+    await showTab(store.get("tab", "clubs"));
     if ($("#entry-id").value) $("#load-team").click();
   } catch (e) { toast(e.message); } finally { if (!$("#entry-id").value) busy(); }
 })();
