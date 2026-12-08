@@ -11,7 +11,7 @@ import traceback
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from fpl import data, model, optimizer, team
+from fpl import data, lastseason, model, optimizer, team, v2
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(ROOT, "static")
@@ -27,22 +27,55 @@ def load_data(force=False):
             if force and os.path.isdir(data.CACHE_DIR):
                 shutil.rmtree(data.CACHE_DIR)
             bs = data.bootstrap()
-            _state.update(bs=bs, fx=data.fixtures(), hist=data.player_histories(bs), proj={})
+            fx, hist = data.fixtures(), data.player_histories(bs)
+            last = lastseason.load(bs)
+            as_of = max([e["id"] for e in bs["events"] if e["finished"]] or [0])
+            base = v2.club_base(bs, fx, hist, last, as_of)
+            _state.update(bs=bs, fx=fx, hist=hist, last=last, base=base,
+                          pbase=v2.player_base(bs, hist, last, base), proj={}, v1=None)
         return _state
 
 
-def projections(overrides=None):
+def projections(overrides=None, assumptions=None):
+    """v2 projections (club totals -> shares -> points) with v1's totals attached for comparison."""
     st = load_data()
     overrides = {int(k): v for k, v in (overrides or {}).items() if v not in (None, "")}
-    key = json.dumps(sorted(overrides.items()))
+    key = json.dumps([sorted(overrides.items()), assumptions or {}], sort_keys=True)
     if key not in st["proj"]:
-        st["proj"][key] = model.project(st["bs"], st["fx"], st["hist"], horizon=MAX_HORIZON,
-                                        minutes_override=overrides)
+        if st["v1"] is None:
+            st["v1"] = model.project(st["bs"], st["fx"], st["hist"], horizon=MAX_HORIZON)
+        p = v2.project(st["bs"], st["fx"], st["hist"], st["last"], assumptions=assumptions,
+                       horizon=MAX_HORIZON, minutes_override=overrides)
+        v1 = {q["id"]: q["xpts"] for q in st["v1"]["players"]}
+        for q in p["players"]:
+            q["v1_xpts"] = v1.get(q["id"], [0] * len(p["gws"]))
+        if len(st["proj"]) > 50:
+            st["proj"].clear()
+        st["proj"][key] = p
     return st["proj"][key]
 
 
+def api_clubs(body):
+    st = load_data()
+    view = v2.club_view(st["base"], (body.get("assumptions") or {}).get("clubs"))
+    view.pop("_fit")
+    view["minutes"] = v2.minutes_summary(st["bs"], st["pbase"], (body.get("assumptions") or {}).get("players"))
+    view["season"] = st["last"]["season"]
+    return view
+
+
+def api_players(body):
+    st = load_data()
+    assumptions = body.get("assumptions") or {}
+    clubs = v2.club_view(st["base"], assumptions.get("clubs"))["clubs"]
+    view = v2.player_view(st["bs"], st["pbase"], assumptions.get("players"), clubs, int(body["team"]),
+                          st["base"]["assists_per_goal"])
+    view["minutes"] = v2.minutes_summary(st["bs"], st["pbase"], assumptions.get("players"))
+    return view
+
+
 def api_projections(body):
-    p = projections(body.get("minutes_override"))
+    p = projections(body.get("minutes_override"), body.get("assumptions"))
     events = {e["id"]: e for e in load_data()["bs"]["events"]}
     nxt = events.get(p["gws"][0]) if p["gws"] else None
     return dict(p, next_deadline=nxt and nxt["deadline_time"])
@@ -53,7 +86,7 @@ def api_team(body):
 
 
 def api_optimise(body):
-    proj = projections(body.get("minutes_override"))
+    proj = projections(body.get("minutes_override"), body.get("assumptions"))
     squad = body.get("squad")
     kwargs = dict(
         bank=float(body.get("bank", 100.0)),
@@ -82,7 +115,8 @@ def api_refresh(body):
     return {"ok": True}
 
 
-ROUTES = {"/api/projections": api_projections, "/api/team": api_team,
+ROUTES = {"/api/v2/clubs": api_clubs, "/api/v2/players": api_players,
+          "/api/projections": api_projections, "/api/team": api_team,
           "/api/optimise": api_optimise, "/api/refresh": api_refresh}
 
 
