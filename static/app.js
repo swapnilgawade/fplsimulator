@@ -36,8 +36,8 @@ function emptyAssumptions() {
 // what the server needs (locks and UI flags stay in the browser)
 const serverAssumptions = () => ({ clubs: state.assumptions.clubs, players: state.assumptions.players });
 function saveAssumptions() {
-  store.set("v2", state.assumptions);
   state.projDirty = true;
+  persist();
 }
 
 const CHIPS = [
@@ -600,7 +600,7 @@ $("#clubs-table").addEventListener("click", (e) => {
     const id = +btn.dataset.lock;
     const locks = state.assumptions.locks.clubs;
     state.assumptions.locks.clubs = locks.includes(id) ? locks.filter((x) => x !== id) : [...locks, id];
-    store.set("v2", state.assumptions);
+    persist();
     renderClubs();
   } else if (btn.dataset.reset) {
     // undo the exact stored adjustment through the same balancing path, so the league stays balanced
@@ -622,7 +622,7 @@ $("#clubs-table").addEventListener("keydown", (e) => {
 });
 $("#autobalance").addEventListener("change", (e) => {
   state.assumptions.autobalance = e.target.checked;
-  store.set("v2", state.assumptions);
+  persist();
 });
 $("#clubs-reset").onclick = async () => {
   state.assumptions.clubs = { for: {}, against: {} };
@@ -754,7 +754,7 @@ $("#players-table").addEventListener("click", (e) => {
   const k = b.dataset.plock;
   const locks = state.assumptions.locks.players;
   state.assumptions.locks.players = locks.includes(k) ? locks.filter((x) => x !== k) : [...locks, k];
-  store.set("v2", state.assumptions);
+  persist();
   renderPlayers();
 });
 $("#club-pills").addEventListener("click", (e) => {
@@ -793,6 +793,218 @@ function renderMovers() {
     <div class="card"><h3>Biggest fallers vs the v1 model</h3><ol>${down.map(li).join("")}</ol></div>`;
 }
 
+// ---------------------------------------------------------------- named scenarios
+
+// Scenarios store the full assumptions (adjustments, locks, auto-balance) by name in this browser.
+// Adjustments are deltas on the base figures, so a scenario stays valid as gameweeks pass.
+state.scenarios = store.get("scenarios", {});
+state.scenario = store.get("scenario", null);
+if (state.scenario && !state.scenarios[state.scenario]) state.scenario = null;
+
+function stable(x) {
+  if (Array.isArray(x)) return "[" + x.map(stable).join(",") + "]";
+  if (x && typeof x === "object") return "{" + Object.keys(x).sort().map((k) => JSON.stringify(k) + ":" + stable(x[k])).join(",") + "}";
+  return JSON.stringify(x);
+}
+const edits = (a) => ({ clubs: a.clubs, players: a.players });
+const hasEdits = (a) => [a.clubs.for, a.clubs.against, a.players.goals, a.players.assists, a.players.minutes].some((m) => Object.keys(m || {}).length);
+function isDirty() {
+  const cur = state.scenarios[state.scenario];
+  return cur ? stable(edits(state.assumptions)) !== stable(edits(cur.assumptions)) : hasEdits(state.assumptions);
+}
+function persistScenarios() {
+  store.set("scenarios", state.scenarios);
+  store.set("scenario", state.scenario);
+}
+function persist() {
+  store.set("v2", state.assumptions);
+  renderScenarioBar();
+}
+
+function renderScenarioBar() {
+  const names = Object.keys(state.scenarios).sort((a, b) => a.localeCompare(b));
+  const label = (n) => {
+    const s = state.scenarios[n];
+    const d = s.saved_at ? new Date(s.saved_at).toLocaleDateString(undefined, { day: "numeric", month: "short" }) : "";
+    return `${esc(n)}${s.gw ? ` · saved GW${s.gw}` : ""}${d ? `, ${d}` : ""}`;
+  };
+  $("#sc-select").innerHTML =
+    (state.scenario ? "" : `<option value="" selected>${hasEdits(state.assumptions) ? "Unsaved scenario" : "Base projections (no edits)"}</option>`) +
+    (state.scenario || hasEdits(state.assumptions) ? `<option value="__base__">Start again from base projections</option>` : "") +
+    names.map((n) => `<option value="${esc(n)}" ${n === state.scenario ? "selected" : ""}>${label(n)}</option>`).join("");
+  const dirty = isDirty();
+  const st = $("#sc-status");
+  st.className = "sc-status" + (dirty ? " dirty" : "");
+  st.textContent = state.scenario
+    ? (dirty ? "Unsaved changes" : "All changes saved")
+    : (dirty ? "Your edits aren't saved as a scenario yet" : names.length ? `${names.length} saved` : "");
+  $("#sc-save").disabled = !dirty;
+  $("#sc-rename").disabled = $("#sc-delete").disabled = !state.scenario;
+  $("#sc-export").disabled = !names.length && !hasEdits(state.assumptions);
+}
+
+async function applyAssumptions(a) {
+  state.assumptions = JSON.parse(JSON.stringify(a));
+  saveAssumptions();
+  state.playersView = null;
+  const tab = store.get("tab", "clubs");
+  busy("Loading scenario…");
+  try {
+    await loadClubs();
+    if (tab === "players") await loadPlayers();
+    if (["planner", "projections", "fixtures"].includes(tab)) await loadProjections();
+  } catch (e) { toast(e.message); } finally { busy(); }
+}
+
+let scMode = null; // "saveas" | "rename"
+function openNameEditor(mode) {
+  scMode = mode;
+  $("#sc-name").value = mode === "rename" ? state.scenario : "";
+  $("#sc-ok").textContent = mode === "rename" ? "Rename" : "Save";
+  $("#sc-actions").hidden = true;
+  $("#sc-edit").hidden = false;
+  $("#sc-name").focus();
+}
+function closeNameEditor() {
+  scMode = null;
+  $("#sc-edit").hidden = true;
+  $("#sc-actions").hidden = false;
+}
+
+function saveScenario(name) {
+  state.scenarios[name] = {
+    assumptions: JSON.parse(JSON.stringify(state.assumptions)),
+    saved_at: new Date().toISOString(),
+    gw: state.clubs?.gw ?? null,
+  };
+  state.scenario = name;
+  persistScenarios();
+  renderScenarioBar();
+  toast(`Saved "${name}"`, true);
+}
+
+$("#sc-save").onclick = () => (state.scenario ? saveScenario(state.scenario) : openNameEditor("saveas"));
+$("#sc-saveas").onclick = () => openNameEditor("saveas");
+$("#sc-rename").onclick = () => openNameEditor("rename");
+$("#sc-cancel").onclick = closeNameEditor;
+$("#sc-name").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") $("#sc-ok").click();
+  if (e.key === "Escape") closeNameEditor();
+});
+$("#sc-ok").onclick = () => {
+  const name = $("#sc-name").value.trim().replace(/\s+/g, " ");
+  if (!name) return toast("Give the scenario a name.");
+  if (name.startsWith("__")) return toast("Pick a different name.");
+  if (scMode === "rename") {
+    if (name !== state.scenario && state.scenarios[name]) return toast(`There's already a scenario called "${name}".`);
+    state.scenarios[name] = state.scenarios[state.scenario];
+    if (name !== state.scenario) delete state.scenarios[state.scenario];
+    state.scenario = name;
+    persistScenarios();
+    closeNameEditor();
+    renderScenarioBar();
+    return toast(`Renamed to "${name}"`, true);
+  }
+  if (state.scenarios[name] && name !== state.scenario && !confirm(`Replace the saved scenario "${name}"?`)) return;
+  closeNameEditor();
+  saveScenario(name);
+};
+$("#sc-delete").onclick = () => {
+  const name = state.scenario;
+  if (!name || !confirm(`Delete the saved scenario "${name}"? Your current edits stay on screen as an unsaved scenario.`)) return;
+  delete state.scenarios[name];
+  state.scenario = null;
+  persistScenarios();
+  renderScenarioBar();
+  toast(`Deleted "${name}"`, true);
+};
+$("#sc-select").addEventListener("change", async (e) => {
+  const v = e.target.value;
+  if (v === (state.scenario || "")) return;
+  const what = state.scenario ? `"${state.scenario}"` : "your edits";
+  if (isDirty() && !confirm(`Discard the unsaved changes to ${what}?`)) return renderScenarioBar();
+  if (v === "__base__") {
+    state.scenario = null;
+    persistScenarios();
+    const fresh = emptyAssumptions();
+    fresh.autobalance = state.assumptions.autobalance;
+    await applyAssumptions(fresh);
+  } else if (state.scenarios[v]) {
+    state.scenario = v;
+    persistScenarios();
+    await applyAssumptions(state.scenarios[v].assumptions);
+  }
+  $("#autobalance").checked = state.assumptions.autobalance !== false;
+  renderScenarioBar();
+});
+
+// ---- export / import
+
+$("#sc-export").onclick = () => {
+  const out = {};
+  for (const [n, s] of Object.entries(state.scenarios)) out[n] = s;
+  if (!state.scenario && hasEdits(state.assumptions)) {
+    out[`Unsaved (${new Date().toLocaleDateString()})`] = { assumptions: state.assumptions, saved_at: new Date().toISOString(), gw: state.clubs?.gw ?? null };
+  }
+  const file = { app: "fplsimulator", kind: "scenarios", version: 1, exported_at: new Date().toISOString(), scenarios: out };
+  const url = URL.createObjectURL(new Blob([JSON.stringify(file, null, 2)], { type: "application/json" }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `fpl-scenarios-${new Date().toISOString().slice(0, 10)}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+
+const ADJ_KEY = /^(\d+|rest:\d+)$/;
+function cleanMap(m) {
+  if (m == null) return {};
+  if (typeof m !== "object" || Array.isArray(m)) throw new Error("bad map");
+  const out = {};
+  for (const [k, v] of Object.entries(m)) {
+    if (!ADJ_KEY.test(k) || typeof v !== "number" || !isFinite(v)) throw new Error("bad entry");
+    out[k] = v;
+  }
+  return out;
+}
+function cleanAssumptions(a) {
+  const out = emptyAssumptions();
+  out.clubs.for = cleanMap(a?.clubs?.for);
+  out.clubs.against = cleanMap(a?.clubs?.against);
+  for (const k of ["goals", "assists", "minutes"]) out.players[k] = cleanMap(a?.players?.[k]);
+  out.locks.clubs = (a?.locks?.clubs || []).filter((x) => Number.isInteger(x));
+  out.locks.players = (a?.locks?.players || []).filter((x) => typeof x === "string" && ADJ_KEY.test(x));
+  out.autobalance = a?.autobalance !== false;
+  return out;
+}
+
+$("#sc-import").onclick = () => $("#sc-file").click();
+$("#sc-file").addEventListener("change", async (e) => {
+  const f = e.target.files[0];
+  e.target.value = "";
+  if (!f) return;
+  let file;
+  try { file = JSON.parse(await f.text()); } catch { return toast("That file isn't valid JSON."); }
+  if (file?.app !== "fplsimulator" || file?.kind !== "scenarios" || typeof file.scenarios !== "object") {
+    return toast("That isn't an FPL Simulator scenarios file.");
+  }
+  let added = 0, same = 0, bad = 0;
+  for (const [rawName, s] of Object.entries(file.scenarios)) {
+    let a;
+    try { a = cleanAssumptions(s?.assumptions); } catch { bad++; continue; }
+    let name = String(rawName).trim().slice(0, 60) || "Imported";
+    if (state.scenarios[name] && stable(edits(state.scenarios[name].assumptions)) === stable(edits(a))) { same++; continue; }
+    for (let i = 2; state.scenarios[name]; i++) name = `${String(rawName).trim().slice(0, 54)} (${i})`;
+    state.scenarios[name] = { assumptions: a, saved_at: typeof s.saved_at === "string" ? s.saved_at : new Date().toISOString(),
+                              gw: Number.isInteger(s.gw) ? s.gw : null };
+    added++;
+  }
+  persistScenarios();
+  renderScenarioBar();
+  toast(`Imported ${added} scenario${added === 1 ? "" : "s"}${same ? `, ${same} already here` : ""}${bad ? `, ${bad} skipped (unreadable)` : ""}.`, added > 0);
+});
+
 // ---------------------------------------------------------------- refresh / boot
 
 $("#refresh").onclick = async () => {
@@ -804,6 +1016,7 @@ $("#refresh").onclick = async () => {
 (async function boot() {
   $("#entry-id").value = store.get("entry", "");
   $("#autobalance").checked = state.assumptions.autobalance !== false;
+  renderScenarioBar();
   busy("Loading projections…");
   try {
     await loadClubs();
