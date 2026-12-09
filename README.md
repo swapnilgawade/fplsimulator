@@ -31,6 +31,11 @@ Projections are built top down, and you can edit each layer before planning:
 
 Edits are saved in the browser as adjustments to the base figures, so they carry over as the data updates.
 
+**Scenarios.** The bar above the steps saves the current edits as a named scenario, and loads, renames
+or deletes saved ones. "Start again from base projections" clears the edits. Scenarios live in the browser you
+made them in; **Export** downloads them all as a JSON file and **Import** adds them back, in any browser,
+without overwriting scenarios already there.
+
 ### Last season's data
 
 The FPL API only serves the current season: it has players' past-season totals but not which club they

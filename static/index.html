@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>FPL Simulator</title>
-  <link rel="stylesheet" href="style.css?v=5">
+  <link rel="stylesheet" href="style.css?v=7">
 </head>
 <body>
   <header class="topbar">
@@ -26,6 +26,26 @@
   </header>
 
   <main>
+    <div class="scenario-bar card" id="scenario-bar">
+      <label class="inline">Scenario
+        <select id="sc-select"></select>
+      </label>
+      <span id="sc-status" class="sc-status"></span>
+      <div class="sc-edit" id="sc-edit" hidden>
+        <input id="sc-name" maxlength="60" placeholder="Scenario name">
+        <button class="small" id="sc-ok">Save</button>
+        <button class="ghost small" id="sc-cancel">Cancel</button>
+      </div>
+      <div class="sc-actions" id="sc-actions">
+        <button class="small" id="sc-save">Save</button>
+        <button class="ghost small" id="sc-saveas">Save as new…</button>
+        <button class="ghost small" id="sc-rename">Rename</button>
+        <button class="ghost small" id="sc-delete">Delete</button>
+        <button class="ghost small" id="sc-export" title="Download all saved scenarios as a file">Export</button>
+        <button class="ghost small" id="sc-import" title="Add scenarios from an exported file">Import</button>
+        <input type="file" id="sc-file" accept=".json,application/json" hidden>
+      </div>
+    </div>
     <!-- STEP 1: CLUBS -->
     <section id="clubs" class="panel active">
       <div class="step-head">
@@ -196,6 +216,6 @@
 
   <div id="toast" hidden></div>
   <div id="loading" hidden><div class="spinner"></div><span id="loading-msg">Working…</span></div>
-  <script src="app.js?v=5"></script>
+  <script src="app.js?v=7"></script>
 </body>
 </html>
